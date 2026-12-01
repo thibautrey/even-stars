@@ -17,12 +17,22 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@evenrealities/even_hub_sdk": "^0.0.7",
-    "@jappyjan/even-realities-ui": "^0.0.8"
+    "@jappyjan/even-realities-ui": "^0.0.8",
+    "@tailwindcss/postcss": "^4.2.2",
+    "class-variance-authority": "^0.7.1",
+    "even-toolkit": "^1.1.2",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4"
   },
   "devDependencies": {
+    "@evenrealities/even_hub_sdk": "^0.0.9",
     "@types/node": "^25.2.3",
-    "typescript": "^5.9.3",
-    "vite": "^7.3.1"
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "autoprefixer": "^10.4.27",
+    "postcss": "^8.5.8",
+    "tailwindcss": "^4.2.2",
+    "typescript": "^6.0.2",
+    "vite": "^8.0.2"
   }
 }

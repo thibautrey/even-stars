@@ -1,22 +1,8 @@
 import type { CompassState, HorizontalCoords } from '../types';
 import type { SearchableObject } from '../types/search';
+import { AppMode } from '../types';
 import { getStarHorizontalCoords, gnomonicProject, normalizeDegrees } from './calculator';
 import { BRIGHT_STARS } from './stars';
-
-interface TextGridConfig {
-  cols: number;
-  rows: number;
-}
-
-const DEFAULT_GRID: TextGridConfig = {
-  cols: 48,
-  rows: 16,
-};
-
-const SKY_FOV = {
-  horizontal: 25,
-  vertical: 25 * (200 / 640),
-};
 
 interface UnicodeSkyRenderOptions {
   state: CompassState;
@@ -25,6 +11,19 @@ interface UnicodeSkyRenderOptions {
   selectedMenuIndex: number;
   finderTarget?: SearchableObject | null;
 }
+
+interface UnicodeSkyLayout {
+  info: string;
+  sky: string;
+  footer: string;
+}
+
+const SKY_COLS = 34;
+const SKY_ROWS = 6;
+const SKY_FOV = {
+  horizontal: 25,
+  vertical: 25 * (200 / 640),
+};
 
 function createGrid(cols: number, rows: number): string[][] {
   return Array.from({ length: rows }, () => Array.from({ length: cols }, () => ' '));
@@ -36,24 +35,30 @@ function setGrid(grid: string[][], x: number, y: number, ch: string): void {
   grid[y][x] = ch;
 }
 
-function putText(grid: string[][], x: number, y: number, text: string): void {
-  for (let i = 0; i < text.length; i += 1) {
-    setGrid(grid, x + i, y, text[i]);
-  }
+function fitLine(text: string, width: number): string {
+  if (text.length <= width) return text;
+  if (width <= 3) return text.slice(0, width);
+  return `${text.slice(0, width - 3)}...`;
 }
 
-function projectToGrid(
-  coords: HorizontalCoords,
-  state: CompassState,
-  cols: number,
-  rows: number,
-): { x: number; y: number } | null {
-  const proj = gnomonicProject(coords, state.orientation, SKY_FOV, cols, rows);
-  if (!proj.visible) return null;
+function wrapText(text: string, width: number, maxLines: number): string[] {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
 
-  const gx = Math.max(0, Math.min(cols - 1, Math.round(proj.x)));
-  const gy = Math.max(0, Math.min(rows - 1, Math.round(proj.y)));
-  return { x: gx, y: gy };
+  const lines: string[] = [];
+  let current = '';
+  for (const word of words) {
+    const next = current ? `${current} ${word}` : word;
+    if (next.length <= width) {
+      current = next;
+    } else {
+      if (current) lines.push(current);
+      current = word;
+      if (lines.length >= maxLines) break;
+    }
+  }
+  if (current && lines.length < maxLines) lines.push(current);
+  return lines.slice(0, maxLines).map((line) => fitLine(line, width));
 }
 
 function glyphForMagnitude(magnitude: number): string {
@@ -75,71 +80,97 @@ function cardinalLabel(azimuth: number): string {
   return 'NW';
 }
 
-function menuLine(labels: string[], selectedIndex: number): string {
-  return labels
-    .map((label, idx) => (idx === selectedIndex ? `[${label}]` : ` ${label} `))
-    .join(' | ');
+function projectToPanel(
+  coords: HorizontalCoords,
+  state: CompassState,
+  width: number,
+  height: number,
+): { x: number; y: number } | null {
+  const proj = gnomonicProject(coords, state.orientation, SKY_FOV, width, height);
+  if (!proj.visible) return null;
+  return {
+    x: Math.max(0, Math.min(width - 1, Math.round(proj.x))),
+    y: Math.max(0, Math.min(height - 1, Math.round(proj.y))),
+  };
 }
 
-function fitLine(text: string, width: number): string {
-  if (text.length <= width) return text;
-  if (width <= 3) return text.slice(0, width);
-  return `${text.slice(0, width - 3)}...`;
-}
-
-function targetGuidance(target: SearchableObject | null | undefined, state: CompassState): string {
-  if (!target) return '';
-
-  const azDelta = normalizeDegrees(target.ra * 15 - state.orientation.azimuth);
-  const shortDelta = azDelta > 180 ? azDelta - 360 : azDelta;
-  const turn = shortDelta > 5 ? '->' : shortDelta < -5 ? '<-' : '^';
-  return `${turn} ${target.name}`;
-}
-
-export function renderUnicodeSky(options: UnicodeSkyRenderOptions): string {
-  const { state, date, menuLabels, selectedMenuIndex, finderTarget } = options;
-  if (!state.location) {
-    return 'Waiting for location...';
+function modeSummary(state: CompassState): string {
+  switch (state.appMode) {
+    case AppMode.TargetFinder:
+      return 'Find target';
+    case AppMode.ConstellationHints:
+      return 'Explain visible object';
+    case AppMode.Time:
+      return 'Time mode';
+    default:
+      return 'Sky';
   }
+}
 
-  const { cols, rows } = DEFAULT_GRID;
-  const grid = createGrid(cols, rows);
-
-  const horizonRow = Math.min(rows - 2, Math.floor(rows * 0.72));
-  for (let x = 0; x < cols; x += 1) {
-    setGrid(grid, x, horizonRow, '-');
-  }
-
+function renderSkyPanel(state: CompassState, date: Date): { text: string; visibleStars: number; featuredName: string } {
+  const grid = createGrid(SKY_COLS, SKY_ROWS);
   let visibleStars = 0;
+  let featuredName = 'Sky';
+  let featuredMag = Number.POSITIVE_INFINITY;
 
   for (const star of BRIGHT_STARS) {
-    const coords = getStarHorizontalCoords(star, state.location, date);
+    const coords = getStarHorizontalCoords(star, state.location!, date);
     if (coords.altitude < -2) continue;
-
-    const pos = projectToGrid(coords, state, cols, rows);
+    const pos = projectToPanel(coords, state, SKY_COLS, SKY_ROWS);
     if (!pos) continue;
 
     setGrid(grid, pos.x, pos.y, glyphForMagnitude(star.magnitude));
     visibleStars += 1;
+
+    if (star.magnitude < featuredMag) {
+      featuredMag = star.magnitude;
+      featuredName = star.name || `HR${star.hr}`;
+    }
   }
 
-  setGrid(grid, Math.floor(cols / 2), Math.floor(rows / 2), 'O');
+  setGrid(grid, Math.floor(SKY_COLS / 2), Math.floor(SKY_ROWS / 2), 'O');
 
-  const heading = `AZ ${Math.round(normalizeDegrees(state.orientation.azimuth))}° ${cardinalLabel(state.orientation.azimuth)}`;
-  const pitch = `ALT ${Math.round(state.orientation.pitch)}°`;
-  const topLine = fitLine(`${heading}  ${pitch}`, cols);
-  putText(grid, 0, 0, topLine);
+  return {
+    text: grid.map((row) => row.join('')).join('\n'),
+    visibleStars,
+    featuredName,
+  };
+}
 
-  const targetLine = targetGuidance(finderTarget, state);
-  if (targetLine) {
-    putText(grid, 0, 1, fitLine(targetLine, cols));
+function renderFooter(menuLabels: string[], selectedMenuIndex: number): string {
+  const menu = menuLabels.slice(0, 3).map((label, index) => {
+    const short = fitLine(label, 14);
+    return index === selectedMenuIndex ? `[${short}]` : short;
+  }).join('   ');
+
+  return `${menu}\nScroll to change  Click to select`;
+}
+
+export function renderUnicodeSky(options: UnicodeSkyRenderOptions): UnicodeSkyLayout {
+  const { state, date, menuLabels, selectedMenuIndex, finderTarget } = options;
+
+  if (!state.location) {
+    return {
+      info: 'Waiting for location',
+      sky: '',
+      footer: '',
+    };
   }
 
-  const footer = fitLine(`Visible stars: ${visibleStars}`, cols);
-  putText(grid, 0, rows - 1, footer);
+  const skyPanel = renderSkyPanel(state, date);
+  const infoLines = [
+    fitLine(
+      `AZ ${Math.round(normalizeDegrees(state.orientation.azimuth))} ${cardinalLabel(state.orientation.azimuth)} ALT ${Math.round(state.orientation.pitch)}`,
+      64,
+    ),
+    fitLine(finderTarget?.name ?? skyPanel.featuredName, 64),
+    ...wrapText(modeSummary(state), 64, 2),
+    `Visible stars: ${skyPanel.visibleStars}`,
+  ];
 
-  const lines = grid.map((row) => row.join(''));
-  lines.push(fitLine(menuLine(menuLabels, selectedMenuIndex), cols));
-
-  return lines.join('\n');
+  return {
+    info: infoLines.join('\n'),
+    sky: skyPanel.text,
+    footer: renderFooter(menuLabels, selectedMenuIndex),
+  };
 }

@@ -19,7 +19,6 @@ export {
   deactivateFindTargetMode,
   handleFindTargetClick,
   handleFindTargetDoubleClick,
-  handleFindTargetScroll,
   handleAudioData,
   getFindTargetOverlay,
   isFindTargetActive,
@@ -33,38 +32,10 @@ export {
   getSelectedModel,
   type OpenAIModel,
 } from './openaiModels';
-export { llmFallbackSearch, getSystemPrompt } from './llmFallback';
+export { llmFallbackSearch } from './llmFallback';
 export {
   getUserCatalogObjects,
   getUserDescription,
   addLLMObjectToCatalog,
   type LLMCelestialObject,
 } from './userCatalog';
-export {
-  getObject,
-  getObjectById,
-  getObjectSpecs,
-  getObjectInfo,
-  hasObject,
-  getObjectsByType,
-  searchObjects,
-  getDeepSkyByCatalogId,
-  getDeepSkyBySubType,
-  getObjectsByConstellation,
-  getObjectsBrighter,
-  getUserDiscoveredObjects,
-  getCatalogSize,
-  getObjectCountByType,
-  getAllConstellations,
-  invalidateCache,
-  refreshCatalog,
-  type CelestialObject,
-  type ObjectSearchResult,
-} from '../sky/objectCatalog';
-export {
-  createSession,
-  resetSession,
-  sessionInfo,
-  type ConversationSession,
-  type ConversationMessage,
-} from './conversationSession';

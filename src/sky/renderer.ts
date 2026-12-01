@@ -903,9 +903,11 @@ function renderInfoOverlay(
 export function generateImageData(
   ctx: CanvasRenderingContext2D
 ): Uint8Array {
-  const imageData = ctx.getImageData(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  const width = ctx.canvas.width;
+  const height = ctx.canvas.height;
+  const imageData = ctx.getImageData(0, 0, width, height);
   const data = imageData.data;
-  const grayData = new Uint8Array(CANVAS_WIDTH * CANVAS_HEIGHT);
+  const grayData = new Uint8Array(width * height);
   
   for (let i = 0, j = 0; i < data.length; i += 4, j++) {
     // Convert RGB to grayscale

@@ -14,22 +14,53 @@ import type {
   HeadOrientation,
 } from './types';
 import { AppMode } from './types';
-import { renderUnicodeSky } from './sky/unicodeRenderer';
 
 import { 
-  createSimplifiedStartupConfig,
+  renderSkyToBuffer,
+  CANVAS_WIDTH, 
+  CANVAS_HEIGHT,
+} from './sky/renderer';
+
+import { 
   CONTAINER_IDS,
+  createSimplifiedStartupConfig,
   getMenuItemNames,
   handleMenuSelect,
   updateInfoPanel,
-  formatForSDK,
   type InfoPanelContent,
+  createFrameCanvases,
+  prepareFrame,
+  sendPreparedFrame,
+  type PreparedFrame,
+  // Horizontal menu
   createMenuState,
   selectNextItem,
   selectPreviousItem,
   getSelectedLabel,
   type HorizontalMenuState,
 } from './ui';
+
+// Transport pipeline (Doom-inspired optimization)
+import {
+  initTransportPipeline,
+  sendTransportFrame,
+  isTransportBusy,
+  getTransportStats,
+  sendTransportTestPattern,
+  updateTransportConfig,
+  resetTransportStats,
+  type MinimalFrameState,
+  type TransportStats,
+} from './ui/minimalTransportPipeline';
+import {
+  DEFAULT_TRANSPORT_CONFIG,
+  MINIMAL_TRANSPORT_CONFIG,
+  BMP_TRANSPORT_CONFIG,
+  FPS_PRESETS,
+  getTransportConfig,
+  applyTransportPreset,
+  type TransportPresetName,
+} from './ui/transportConfig';
 
 import {
   getCurrentPosition,
@@ -42,6 +73,7 @@ import {
 import {
   updateExplainMode,
   handleExplainClick,
+  renderExplainOverlay,
   resetExplainManager,
   type ExplainDisplay,
 } from './explain';
@@ -58,11 +90,11 @@ import {
   deactivateFindTargetMode,
   handleFindTargetClick,
   handleFindTargetDoubleClick,
-  handleFindTargetScroll,
   handleAudioData,
   getFindTargetOverlay,
   isFindTargetActive,
   processManualText,
+  renderFindTargetOverlay,
   saveApiKey,
   loadApiKey,
   fetchModels,
@@ -79,6 +111,7 @@ import {
   timeMenuSelectPrev,
   timeMenuConfirm,
   getEffectiveDate,
+  renderTimeMenuOverlay,
   getTimeMenuDisplayLabel,
   resetTimeMenu,
 } from './time';
@@ -101,6 +134,11 @@ let menuState: HorizontalMenuState = createMenuState(getMenuItemNames());
 // SDK bridge instance
 let bridge: EvenAppBridge | null = null;
 
+// Offscreen canvases for rendering and transport
+let skyCanvas: HTMLCanvasElement | null = null;
+let skyCtx: CanvasRenderingContext2D | null = null;
+let preparedFrame: PreparedFrame | null = null;
+
 // Event unsubscribers
 let deviceStatusUnsubscribe: (() => void) | null = null;
 let evenHubEventUnsubscribe: (() => void) | null = null;
@@ -108,7 +146,18 @@ let evenHubEventUnsubscribe: (() => void) | null = null;
 // Render loop
 let renderLoopId: number | null = null;
 let lastRenderTime = 0;
-const RENDER_INTERVAL = 100; // Render at 10 FPS to avoid overloading glasses
+
+/**
+ * Get current render interval based on transport config.
+ * Default: 333ms (3 FPS) for stability
+ */
+function getRenderInterval(): number {
+  const config = getTransportConfig();
+  return Math.floor(1000 / config.targetFps);
+}
+
+// Initialize transport config
+applyTransportPreset('minimal'); // Start with minimal for testing
 
 // Swipe/scroll throttle — prevents rapid-fire scroll events from double-triggering
 const SWIPE_COOLDOWN_MS = 300;
@@ -122,8 +171,9 @@ function swipeThrottleOk(): boolean {
   return true;
 }
 
-// Track last sky text to avoid redundant updates
-let lastSkyTextContent = '';
+// Image update queue
+let imageUpdatePending = false;
+let uiInitialized = false;
 
 /**
  * Initialize the application
@@ -192,7 +242,10 @@ async function init(): Promise<void> {
  * Initialize the offscreen canvas for glasses rendering
  */
 function initSkyCanvas(): void {
-  console.log('Unicode sky renderer enabled (no image canvas)');
+  frameCanvases = createFrameCanvases();
+  skyCanvas = frameCanvases.skyRenderCanvas;
+  skyCtx = frameCanvases.skyRenderCtx;
+  console.log(`Sky canvas initialized: ${skyCanvas.width}x${skyCanvas.height}`);
 }
 
 /**
@@ -410,14 +463,31 @@ async function initGlassesUI(): Promise<void> {
   if (!bridge) return;
 
   const config = createSimplifiedStartupConfig(appState.menuItems);
-  console.log('Creating glasses UI with horizontal menu:', JSON.stringify(config.toJson(), null, 2));
+  console.log('Creating glasses UI:', JSON.stringify(config.toJson(), null, 2));
   const result = await bridge.createStartUpPageContainer(config);
+  if (result === 0) {
+    uiInitialized = true;
+  }
 
   switch (result) {
     case 0:
       console.log('Glasses UI created successfully');
-      // Send initial image after a short delay to ensure container is ready
-      setTimeout(() => {
+      
+      // Initialize the transport pipeline
+      initTransportPipeline(bridge);
+      console.log('[Transport] Pipeline initialized with config:', getTransportConfig());
+      
+      // Send initial test pattern to verify transport works
+      setTimeout(async () => {
+        console.log('[Transport] Sending initial test pattern...');
+        try {
+          await sendTransportTestPattern('checkerboard');
+          console.log('[Transport] Test pattern sent successfully');
+        } catch (e) {
+          console.warn('[Transport] Test pattern failed, continuing with normal render:', e);
+        }
+        
+        // Start normal rendering after test
         render();
       }, 500);
       break;
@@ -717,15 +787,6 @@ function handleRingDoubleClick(): void {
  * Handle menu navigation (next/prev)
  */
 function handleMenuNavigation(direction: 'next' | 'prev'): void {
-  // If Find Target mode has a candidate list showing, scroll within it
-  if (appState.appMode === AppMode.TargetFinder && isFindTargetActive()) {
-    const consumed = handleFindTargetScroll(direction);
-    if (consumed) {
-      render();
-      return;
-    }
-  }
-
   // If time menu is open, navigate within it instead of the main menu
   if (appState.appMode === AppMode.Time && isTimeMenuOpen()) {
     if (direction === 'next') {
@@ -816,7 +877,7 @@ function handleOrientationChange(orientation: HeadOrientation): void {
  */
 function startRenderLoop(): void {
   const loop = (timestamp: number) => {
-    if (timestamp - lastRenderTime >= RENDER_INTERVAL) {
+    if (timestamp - lastRenderTime >= getRenderInterval()) {
       render();
       lastRenderTime = timestamp;
     }
@@ -845,7 +906,7 @@ let currentExplainDisplay: ExplainDisplay | null = null;
  * Render the sky to glasses
  */
 function render(): void {
-  if (!appState.location) return;
+  if (!skyCtx || !appState.location) return;
 
   // Update explain mode if active
   if (appState.appMode === AppMode.ConstellationHints) {
@@ -873,56 +934,99 @@ function render(): void {
     menuState.items[timeItemIndex].label = getTimeMenuDisplayLabel();
   }
 
-  // Update glasses display (unicode sky + info text)
+  // Prepare and send the reduced transport frame.
   updateGlassesDisplay();
 }
 
-// Track last text content to avoid redundant updates
-let lastTextContent: string = '';
+let queuedRender = false;
+let activeRenderPromise: Promise<void> | null = null;
+let frameCanvases = createFrameCanvases();
 
 /**
- * Update the glasses display with current sky view
+ * Update the glasses display with current sky view.
+ * Uses the Doom-inspired transport pipeline for better performance.
  */
 async function updateGlassesDisplay(): Promise<void> {
-  if (!bridge || !appState.isConnected || !appState.location) {
+  if (!bridge || !appState.isConnected || !uiInitialized || !appState.location) {
     return;
   }
 
-  // Build unicode sky snapshot (hot path: text only, no image upload).
-  const skyTextContent = renderUnicodeSky({
-    state: appState,
-    date: getEffectiveDate(),
-    menuLabels: menuState.items.map((item) => item.label),
-    selectedMenuIndex: menuState.selectedIndex,
-    finderTarget: appState.focusTarget as any,
-  });
-
-  try {
-    if (skyTextContent !== lastSkyTextContent) {
-      const { TextContainerUpgrade } = await import('@evenrealities/even_hub_sdk');
-      const skyUpdate = TextContainerUpgrade.fromJson({
-        containerID: CONTAINER_IDS.SKY_TEXT,
-        content: skyTextContent,
-      });
-      await bridge.textContainerUpgrade(skyUpdate);
-      lastSkyTextContent = skyTextContent;
-    }
-
-    // Keep a compact info panel in a secondary text container.
-    const textContent = formatForSDK(currentInfoContent);
-    if (textContent !== lastTextContent) {
-      const { TextContainerUpgrade } = await import('@evenrealities/even_hub_sdk');
-      const textUpdate = TextContainerUpgrade.fromJson({
-        containerID: CONTAINER_IDS.INFO_TEXT,
-        content: textContent,
-      });
-      
-      await bridge.textContainerUpgrade(textUpdate);
-      lastTextContent = textContent;
-    }
-  } catch (error) {
-    console.error('Error updating text display:', error);
+  // Check if transport pipeline is available and initialized
+  const config = getTransportConfig();
+  
+  if (config.mode === 'bmp1bit') {
+    // Use new transport pipeline (BMP mode)
+    await updateGlassesDisplayTransport();
+  } else {
+    // Use original pipeline (PNG mode)
+    await updateGlassesDisplayOriginal();
   }
+}
+
+/**
+ * Original display update (PNG mode).
+ * Kept for compatibility and testing.
+ */
+async function updateGlassesDisplayOriginal(): Promise<void> {
+  if (!bridge || !appState.isConnected || !uiInitialized || !appState.location) {
+    return;
+  }
+
+  if (imageUpdatePending) {
+    queuedRender = true;
+    return;
+  }
+
+  imageUpdatePending = true;
+  activeRenderPromise = (async () => {
+    try {
+      preparedFrame = await prepareFrame(frameCanvases, {
+        location: appState.location!,
+        orientation: appState.orientation,
+        appMode: appState.appMode,
+        infoContent: currentInfoContent,
+        explainDisplay: currentExplainDisplay,
+        menuState,
+        finderTarget: appState.focusTarget as any,
+      });
+      await sendPreparedFrame(bridge, preparedFrame);
+    } catch (error) {
+      console.error('Error updating glasses display:', error);
+    } finally {
+      imageUpdatePending = false;
+      activeRenderPromise = null;
+      if (queuedRender) {
+        queuedRender = false;
+        void updateGlassesDisplayOriginal();
+      }
+    }
+  })();
+
+  await activeRenderPromise;
+}
+
+/**
+ * Transport pipeline display update (BMP mode).
+ * Uses Doom-inspired optimizations for stable BLE transport.
+ */
+async function updateGlassesDisplayTransport(): Promise<void> {
+  if (!bridge || !appState.isConnected || !uiInitialized || !appState.location) {
+    return;
+  }
+
+  // Frame dropping: skip if transport is busy
+  if (isTransportBusy()) {
+    return;
+  }
+
+  const state: MinimalFrameState = {
+    location: appState.location,
+    orientation: appState.orientation,
+    appMode: appState.appMode,
+    finderTarget: appState.focusTarget as any,
+  };
+
+  await sendTransportFrame(state);
 }
 
 /**
@@ -957,6 +1061,7 @@ function cleanup(): void {
   if (bridge) {
     bridge.shutDownPageContainer(0);
   }
+  uiInitialized = false;
 }
 
 // Handle page unload
@@ -978,10 +1083,33 @@ window.addEventListener('beforeunload', cleanup);
   console.log('Menu items:', appState.menuItems);
   console.log('Selected index:', appState.selectedMenuIndex);
   console.log('Menu state:', menuState);
-  console.log('Container IDs:', CONTAINER_IDS);
   console.log('Ring events: SCROLL_TOP=prev, SCROLL_BOTTOM=next, CLICK=select, DOUBLE_CLICK=back');
   console.log('Keyboard: W/K/↑=prev, S/J/↓=next, Enter=click, Escape=double-click, 1/2/3=select by number');
   console.log('Console: selectMenuItem(0), handleMenuNavigation("next"), handleRingClick(), handleRingDoubleClick()');
+};
+
+// Transport pipeline debug functions
+(window as unknown as Record<string, unknown>).transportStats = () => {
+  const stats = getTransportStats();
+  const config = getTransportConfig();
+  console.log('=== Transport Pipeline ===');
+  console.log('Config:', config);
+  console.log('Stats:', stats);
+  console.log('Max FPS estimate:', getTransportMaxFps());
+  console.log('Is busy:', isTransportBusy());
+};
+(window as unknown as Record<string, unknown>).sendTestPattern = async (pattern?: 'checkerboard' | 'gradient' | 'bars') => {
+  console.log('[Transport] Sending test pattern:', pattern || 'checkerboard');
+  await sendTransportTestPattern(pattern as any);
+};
+(window as unknown as Record<string, unknown>).setTransportPreset = (preset: TransportPresetName) => {
+  console.log('[Transport] Applying preset:', preset);
+  applyTransportPreset(preset);
+  console.log('[Transport] New config:', getTransportConfig());
+};
+(window as unknown as Record<string, unknown>).resetTransportStats = () => {
+  resetTransportStats();
+  console.log('[Transport] Stats reset');
 };
 
 // Wire up Developer Panel "Find Target (Manual)" controls
